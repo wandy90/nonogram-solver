@@ -1,12 +1,18 @@
 // Nonogram solver — exact, deterministic, no clock/env/network use.
 // Strategy: DP line solver (forward/backward placement feasibility) to a
-// fixpoint over rows/columns, then depth-first search branching on a cell of
-// the most constrained unfinished line (fewest unknown cells, ties broken by
-// fewest remaining placements counted by DP). All budgets are counted in
+// fixpoint over rows/columns, probing (tentatively set each unknown cell,
+// propagate, keep the deductions both trials agree on and rule out values
+// that contradict), and depth-first search branching on the cell whose
+// trials fixed the most. The search runs as a ladder of attempts: the first
+// is the plain deterministic search with uncapped probing; later attempts
+// cap the probing trials per node (most-constrained cells first) and
+// re-roll branch tie-breaks and value order with a fixed-seed PRNG, so a
+// hard instance gets several independent draws from the runtime
+// distribution instead of one unlucky path. All budgets are counted in
 // deterministic work units (line solves and search nodes), never wall time,
-// so two runs produce identical output. Every instance is always answered in
-// the required format: on search exhaustion or any unexpected failure the
-// fallback is an all-'.' grid.
+// so two runs produce identical output. Every instance is always answered
+// in the required format: on search exhaustion or any unexpected failure
+// the fallback is an all-'.' grid.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -14,12 +20,26 @@ const UNKNOWN = 0;
 const FILLED = 1;
 const EMPTY = 2;
 
-// Deterministic work budgets (counted, never time-based). The per-puzzle
-// cap gives every instance a fair share: an instance that cannot be solved
-// within it falls back to an all-empty grid instead of starving the rest.
-const MAX_LINE_SOLVES_TOTAL = 700000; // across the whole set
-const MAX_LINE_SOLVES_PER_PUZZLE = 150000;
-const MAX_NODES_PER_PUZZLE = 200000;
+// Deterministic work budgets (counted, never time-based). A global cap
+// bounds the whole set; per-puzzle caps sized by area keep one hopeless
+// instance from starving the rest, while still giving a large instance
+// enough work for the uncapped-probing attempt that cracks the tractable
+// ones. An instance that cannot be solved within its cap falls back to an
+// all-empty grid (answered, 0 points).
+const MAX_LINE_SOLVES_TOTAL = 800000; // across the whole set
+const MAX_LINE_SOLVES_SMALL = 100000; // area <= BIG_AREA
+const MAX_LINE_SOLVES_BIG = 320000; // area > BIG_AREA
+const BIG_AREA = 2500;
+// Search attempts per puzzle: attempt 0 is deterministic with uncapped
+// probing; later attempts use capped probing and PRNG tie-breaking.
+// `nodes` caps the DFS nodes of the attempt; the line-solve caps above
+// usually bind first on large puzzles.
+const ATTEMPTS = [
+  { nodes: 30, trialCap: Infinity },
+  { nodes: 60, trialCap: 700 },
+  { nodes: 120, trialCap: 700 },
+  { nodes: 240, trialCap: 700 },
+];
 
 let lineSolves = 0;
 let lineSolveCap = MAX_LINE_SOLVES_TOTAL;
@@ -344,68 +364,86 @@ let impact = new Int32Array(0);
 let impactValue = new Int8Array(0); // value whose trial fixed more, per cell
 
 /**
- * Probing on `grid` (changed in place): propagate to a fixpoint, then try
- * every unknown cell both ways; a value that contradicts is ruled out, the
- * cells both trials agree on are set. At most PROBE_PASSES passes per call:
- * one pass captures most of the value, and the search's child nodes keep
- * probing, so capping here interleaves probing with branching instead of
- * burning the whole budget at one node. Returns 'solved' (grid holds the
- * solution) | 'stuck' | 'contradiction' | 'budget'.
+ * Probing on `grid` (changed in place): try unknown cells both ways; a
+ * value that contradicts is ruled out, the cells both trials agree on are
+ * set. Cells are tried in order of (unknowns in their row + unknowns in
+ * their column) ascending — the most constrained region first — and the
+ * pass stops once `trialCap` trials have run (one trial = one cell set to
+ * one value); every deduction made along the way is sound regardless of
+ * the cap. One pass per call: the search's child nodes probe again, so
+ * capping here interleaves probing with branching instead of burning the
+ * whole budget at one node. Returns 'solved' (grid holds the solution) |
+ * 'stuck' | 'contradiction' | 'budget'.
  */
-const PROBE_PASSES = 1;
-function probe(puzzle, grid) {
+function probe(puzzle, grid, trialCap) {
   const W = puzzle.width;
   const H = puzzle.height;
   impact = new Int32Array(W * H);
   impactValue = new Int8Array(W * H);
-  for (let pass = 0, moved = true; pass < PROBE_PASSES && moved; pass++) {
-    moved = false;
-    for (let cell = 0; cell < grid.length; cell++) {
-      if (grid[cell] !== UNKNOWN) continue;
-      const a = trial(puzzle, grid, cell, FILLED);
-      if (a.status === 'budget') return 'budget';
-      if (a.status === 'solved') {
-        grid.set(a.grid);
-        return 'solved';
+  // Order cells by constraint density: fewest unknowns in row+column first.
+  const rowUnk = new Int32Array(H);
+  const colUnk = new Int32Array(W);
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      if (grid[y * W + x] === UNKNOWN) {
+        rowUnk[y]++;
+        colUnk[x]++;
       }
-      const b = trial(puzzle, grid, cell, EMPTY);
-      if (b.status === 'budget') return 'budget';
-      if (b.status === 'solved' && a.status === 'contradiction') {
-        grid.set(b.grid);
-        return 'solved';
-      }
-      if (a.status === 'contradiction' && b.status === 'contradiction') {
-        return 'contradiction';
-      }
-      // Record impact for branch choice: cells fixed by the weaker trial.
-      impact[cell] = a.fixed < b.fixed ? a.fixed : b.fixed;
-      impactValue[cell] = a.fixed >= b.fixed ? FILLED : EMPTY;
+    }
+  }
+  const cells = [];
+  for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) cells.push(i);
+  cells.sort((a, b) => {
+    const sa = rowUnk[(a / W) | 0] + colUnk[a % W];
+    const sb = rowUnk[(b / W) | 0] + colUnk[b % W];
+    return sa - sb || a - b;
+  });
+  let trials = 0;
+  for (const cell of cells) {
+    if (grid[cell] !== UNKNOWN) continue;
+    if (trials >= trialCap) break;
+    trials++;
+    const a = trial(puzzle, grid, cell, FILLED);
+    if (a.status === 'budget') return 'budget';
+    if (a.status === 'solved') {
+      grid.set(a.grid);
+      return 'solved';
+    }
+    trials++;
+    const b = trial(puzzle, grid, cell, EMPTY);
+    if (b.status === 'budget') return 'budget';
+    if (b.status === 'solved' && a.status === 'contradiction') {
+      grid.set(b.grid);
+      return 'solved';
+    }
+    if (a.status === 'contradiction' && b.status === 'contradiction') {
+      return 'contradiction';
+    }
+    // Record impact for branch choice: cells fixed by the weaker trial.
+    impact[cell] = a.fixed < b.fixed ? a.fixed : b.fixed;
+    impactValue[cell] = a.fixed >= b.fixed ? FILLED : EMPTY;
+    if (a.status === 'contradiction') {
+      grid.set(b.grid);
+    } else if (b.status === 'contradiction') {
+      grid.set(a.grid);
+    } else {
+      const dr = new Uint8Array(H);
+      const dc = new Uint8Array(W);
       let changed = false;
-      if (a.status === 'contradiction') {
-        grid.set(b.grid);
-        changed = true;
-      } else if (b.status === 'contradiction') {
-        grid.set(a.grid);
-        changed = true;
-      } else {
-        const dr = new Uint8Array(H);
-        const dc = new Uint8Array(W);
-        for (let i = 0; i < grid.length; i++) {
-          if (grid[i] === UNKNOWN && a.grid[i] !== UNKNOWN && a.grid[i] === b.grid[i]) {
-            grid[i] = a.grid[i];
-            dr[(i / W) | 0] = 1;
-            dc[i % W] = 1;
-            changed = true;
-          }
-        }
-        if (changed) {
-          const st = propagate(puzzle, grid, dr, dc);
-          if (st === 'budget') return 'budget';
-          if (st === 'solved') return 'solved';
-          if (st === 'contradiction') return 'contradiction';
+      for (let i = 0; i < grid.length; i++) {
+        if (grid[i] === UNKNOWN && a.grid[i] !== UNKNOWN && a.grid[i] === b.grid[i]) {
+          grid[i] = a.grid[i];
+          dr[(i / W) | 0] = 1;
+          dc[i % W] = 1;
+          changed = true;
         }
       }
-      if (changed) moved = true;
+      if (changed) {
+        const st = propagate(puzzle, grid, dr, dc);
+        if (st === 'budget') return 'budget';
+        if (st === 'solved') return 'solved';
+        if (st === 'contradiction') return 'contradiction';
+      }
     }
   }
   for (let i = 0; i < grid.length; i++) {
@@ -414,8 +452,24 @@ function probe(puzzle, grid) {
   return verify(puzzle, grid) ? 'solved' : 'contradiction';
 }
 
-/** Depth-first search for one solution. Returns a solved grid or null. */
-function search(puzzle, startGrid) {
+/** Fixed-seed PRNG (mulberry32) — deterministic across runs and machines. */
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), a | 1);
+    t = (t + Math.imul(t ^ (t >>> 7), t | 61)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * One depth-first search attempt. `rnd` is null for the deterministic
+ * attempt; otherwise branch ties among max-impact cells are picked with
+ * the PRNG and the value order is flipped with probability 0.35, making
+ * attempts independent draws. Returns { found, nodes, outOfBudget }.
+ */
+function searchAttempt(puzzle, startGrid, nodeCap, trialCap, rnd) {
   const W = puzzle.width;
   const H = puzzle.height;
   let nodes = 0;
@@ -423,7 +477,7 @@ function search(puzzle, startGrid) {
 
   const visit = (grid, dirtyRows, dirtyCols) => {
     if (outOfBudget) return null;
-    if (++nodes > MAX_NODES_PER_PUZZLE) {
+    if (++nodes > nodeCap) {
       outOfBudget = true;
       return null;
     }
@@ -435,29 +489,41 @@ function search(puzzle, startGrid) {
       return null;
     }
     if (st0 === 'contradiction') return null;
-    const st = probe(puzzle, grid);
+    const st = probe(puzzle, grid, trialCap);
     if (st === 'solved') return grid;
     if (st === 'budget') {
       outOfBudget = true;
       return null;
     }
     if (st === 'contradiction') return null;
-    // Branch: unknown cell with the greatest probe impact (ties: first in
-    // row-major order); value order: the trial that fixed more first.
-    // When probing fixed nothing anywhere, fall back to the most
-    // constrained line instead of an arbitrary first cell.
-    let cell = -1;
+    // Branch: unknown cell with the greatest probe impact; value order:
+    // the trial that fixed more first. When probing fixed nothing
+    // anywhere, fall back to the most constrained line's first cell.
     let bestImpact = -1;
     for (let i = 0; i < grid.length; i++) {
-      if (grid[i] === UNKNOWN && impact[i] > bestImpact) {
-        bestImpact = impact[i];
-        cell = i;
+      if (grid[i] === UNKNOWN && impact[i] > bestImpact) bestImpact = impact[i];
+    }
+    let cell = -1;
+    if (bestImpact > 0) {
+      if (rnd) {
+        const ties = [];
+        for (let i = 0; i < grid.length; i++) {
+          if (grid[i] === UNKNOWN && impact[i] === bestImpact) ties.push(i);
+        }
+        cell = ties[(rnd() * ties.length) | 0];
+      } else {
+        for (let i = 0; i < grid.length; i++) {
+          if (grid[i] === UNKNOWN && impact[i] === bestImpact) {
+            cell = i;
+            break;
+          }
+        }
       }
     }
-    if (bestImpact <= 0) cell = branchCell(puzzle, grid);
     if (cell < 0) cell = branchCell(puzzle, grid);
     if (cell < 0) return null;
-    const first = impactValue[cell] === EMPTY ? EMPTY : FILLED;
+    let first = impactValue[cell] === EMPTY ? EMPTY : FILLED;
+    if (rnd && rnd() < 0.35) first = first === FILLED ? EMPTY : FILLED;
     const second = first === FILLED ? EMPTY : FILLED;
     for (const v of [first, second]) {
       const g = grid.slice();
@@ -476,20 +542,29 @@ function search(puzzle, startGrid) {
   const dr = new Uint8Array(H).fill(1);
   const dc = new Uint8Array(W).fill(1);
   const found = visit(startGrid, dr, dc);
-  if (DEBUG) console.error(`search nodes=${nodes} outOfBudget=${outOfBudget} lineSolves=${lineSolves}`);
-  return found;
+  return { found, nodes, outOfBudget };
 }
 
 function solvePuzzle(puzzle) {
-  lineSolveCap = Math.min(lineSolves + MAX_LINE_SOLVES_PER_PUZZLE, MAX_LINE_SOLVES_TOTAL);
+  const area = puzzle.width * puzzle.height;
+  const perPuzzle = area > BIG_AREA ? MAX_LINE_SOLVES_BIG : MAX_LINE_SOLVES_SMALL;
+  lineSolveCap = Math.min(lineSolves + perPuzzle, MAX_LINE_SOLVES_TOTAL);
   const grid = new Int8Array(puzzle.width * puzzle.height);
   const dr = new Uint8Array(puzzle.height).fill(1);
   const dc = new Uint8Array(puzzle.width).fill(1);
   const status = propagate(puzzle, grid, dr, dc);
   if (status === 'solved') return grid;
   if (status === 'stuck') {
-    const found = search(puzzle, grid);
-    if (found && verify(puzzle, found)) return found;
+    for (let attempt = 0; attempt < ATTEMPTS.length; attempt++) {
+      const { nodes: nodeCap, trialCap } = ATTEMPTS[attempt];
+      const rnd = attempt === 0 ? null : mulberry32(0x9e3779b9 ^ (attempt * 2654435761));
+      const r = searchAttempt(puzzle, grid.slice(), nodeCap, trialCap, rnd);
+      if (DEBUG) {
+        console.error(`attempt ${attempt} nodes=${r.nodes} found=${!!r.found} lineSolves=${lineSolves}`);
+      }
+      if (r.found && verify(puzzle, r.found)) return r.found;
+      if (lineSolves >= lineSolveCap) break;
+    }
   }
   // Contradiction, budget spent, or search exhausted: fall back to a
   // correctly-formatted all-empty grid (answered, 0 points).
